@@ -1251,7 +1251,7 @@ canvas {
   margin-bottom: 3px;
 }
 
-/* ── Global stats panel (About) ─────────────────────────────────────────────── */
+/* ---- Global stats panel (About) ---- */
 .stat-panel {
   display: flex;
   flex-direction: column;
@@ -1382,7 +1382,7 @@ canvas {
   margin-top: 16px;
 }
 
-/* ── Changelog (About chrome, remote body — see Changelog.tsx) ──────────────── */
+/* ---- Changelog (About chrome, remote body — see Changelog.tsx) ---- */
 /* Version heading + its "(this build)" flag on one row. Centred, NOT baseline-aligned: a
    <canvas> takes its bottom margin edge as its baseline, so baseline alignment would line the
    two glyph strips up by their bottoms and hang the smaller flag below the version's midline. */
@@ -2285,7 +2285,7 @@ canvas {
   text-align: center;
 }
 
-/* ── Network / multiplayer lobby ─────────────────────────────────────────── */
+/* ---- Network / multiplayer lobby ---- */
 /* Full-screen overlay like the other menus: fixed + backdrop so it hides the game
    underneath, and (being an opaque covering layer) captures pointer input so a
    drag can't aim/fire the battle behind it. Same darkened title plate as Settings. */

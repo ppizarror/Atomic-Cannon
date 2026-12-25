@@ -309,7 +309,8 @@ describe('Ultra only reads the weapons the HUD actually shows', () => {
       addCredits(n: number): void;
       getCredits(): number;
     };
-    ultraThreatAgainst(t: unknown): {hasNuke: boolean};
+    m_scout: {threatAgainst(t: unknown, env: unknown): {hasNuke: boolean}};
+    scoutEnv(): unknown;
     m_tanks: unknown[];
   };
 
@@ -328,7 +329,7 @@ describe('Ultra only reads the weapons the HUD actually shows', () => {
     for (let i = 0; i < before; i++) econ.buy(FILLER[i]);
     econ.buy(A_BOMB);
     econ.addCredits(-econ.getCredits()); // broke, so affordability can't stand in for SEEING the round
-    return gc.ultraThreatAgainst(gc.m_tanks[0]).hasNuke;
+    return gc.m_scout.threatAgainst(gc.m_tanks[0], gc.scoutEnv()).hasNuke;
   };
 
   it('sees a nuke sitting in the visible rows', () => {
@@ -386,8 +387,8 @@ describe('how long a bleeding tank has left', () => {
     setHumanCount(n: number): void;
     setDifficulty(n: number): void;
     startGame(n: number): void;
-    ultraSecondsToDie(t: unknown): number;
-    ultraImpactSeconds(): number;
+    m_scout: {secondsToDie(t: unknown, env: unknown): number; impactSeconds(env: unknown): number};
+    scoutEnv(): unknown;
     // getHealth() hands back a COPY, so a test that needs a specific health writes the field itself.
     m_tanks: {m_health: {nLife: number; nShield: number; nArmor: number; nHazmat: number}}[];
     m_land: {radiationAt(x: number): boolean; getRadiationZones(): {damagePerSecond: number}[]};
@@ -412,8 +413,8 @@ describe('how long a bleeding tank has left', () => {
     h.nShield = 0;
     h.nArmor = 0;
     h.nHazmat = 0;
-    expect(gc.ultraSecondsToDie(gc.m_tanks[1])).toBeCloseTo(0.2, 2);
-    expect(gc.ultraSecondsToDie(gc.m_tanks[1])).toBeLessThan(gc.ultraImpactSeconds()); // → not a target
+    expect(gc.m_scout.secondsToDie(gc.m_tanks[1], gc.scoutEnv())).toBeCloseTo(0.2, 2);
+    expect(gc.m_scout.secondsToDie(gc.m_tanks[1], gc.scoutEnv())).toBeLessThan(gc.m_scout.impactSeconds(gc.scoutEnv())); // → not a target
   });
 
   it('counts the shield the fallout has to chew through first', () => {
@@ -423,8 +424,10 @@ describe('how long a bleeding tank has left', () => {
     h.nShield = 500;
     h.nArmor = 0;
     h.nHazmat = 0;
-    expect(gc.ultraSecondsToDie(gc.m_tanks[1])).toBeCloseTo(5.2, 2); // 5s of shield, then 0.2s of life
-    expect(gc.ultraSecondsToDie(gc.m_tanks[1])).toBeGreaterThan(gc.ultraImpactSeconds()); // still a target
+    expect(gc.m_scout.secondsToDie(gc.m_tanks[1], gc.scoutEnv())).toBeCloseTo(5.2, 2); // 5s of shield, then 0.2s of life
+    expect(gc.m_scout.secondsToDie(gc.m_tanks[1], gc.scoutEnv())).toBeGreaterThan(
+      gc.m_scout.impactSeconds(gc.scoutEnv()),
+    ); // still a target
   });
 
   it('treats full hazmat as immunity — that tank is never dying of fallout', () => {
@@ -433,12 +436,12 @@ describe('how long a bleeding tank has left', () => {
     h.nLife = 20;
     h.nShield = 0;
     h.nHazmat = 100;
-    expect(gc.ultraSecondsToDie(gc.m_tanks[1])).toBe(Infinity);
+    expect(gc.m_scout.secondsToDie(gc.m_tanks[1], gc.scoutEnv())).toBe(Infinity);
   });
 
   it('is Infinity on clean ground', () => {
     const gc = onFallout(100);
     gc.m_land.radiationAt = () => false;
-    expect(gc.ultraSecondsToDie(gc.m_tanks[1])).toBe(Infinity);
+    expect(gc.m_scout.secondsToDie(gc.m_tanks[1], gc.scoutEnv())).toBe(Infinity);
   });
 });

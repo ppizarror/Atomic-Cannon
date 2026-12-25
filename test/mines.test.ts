@@ -34,12 +34,12 @@ describe('Deployed mine gravity', () => {
     expect(newSurf).toBeGreaterThan(surf0); // surface is now lower
 
     // The mine is still floating at the old height until gravity runs.
-    expect(priv(gc).m_mines[0].y).toBe(surf0);
+    expect(priv(gc).m_mineField.list()[0].y).toBe(surf0);
 
     for (let f = 0; f < 240; f++) priv(gc).settleMines(1 / 60); // ~4s of falling
 
-    expect(priv(gc).m_mines[0].y).toBeCloseTo(newSurf, 0); // landed on the new surface
-    expect(priv(gc).m_mines[0].vy).toBe(0); // and came to rest
+    expect(priv(gc).m_mineField.list()[0].y).toBeCloseTo(newSurf, 0); // landed on the new surface
+    expect(priv(gc).m_mineField.list()[0].vy).toBe(0); // and came to rest
   });
 
   it('accelerates downward under gravity (does not teleport)', () => {
@@ -50,13 +50,13 @@ describe('Deployed mine gravity', () => {
     digHole(gc, x, 200); // deep hole so it is airborne for several frames
 
     priv(gc).settleMines(1 / 60);
-    const y1 = priv(gc).m_mines[0].y;
+    const y1 = priv(gc).m_mineField.list()[0].y;
     priv(gc).settleMines(1 / 60);
-    const y2 = priv(gc).m_mines[0].y;
+    const y2 = priv(gc).m_mineField.list()[0].y;
 
     expect(y1).toBeGreaterThan(surf0); // it has started to drop
     expect(y2 - y1).toBeGreaterThan(0); // still moving down
-    expect(priv(gc).m_mines[0].vy).toBeGreaterThan(0); // under gravity, speeding up
+    expect(priv(gc).m_mineField.list()[0].vy).toBeGreaterThan(0); // under gravity, speeding up
   });
 
   it('stays glued to the surface when the terrain is unchanged', () => {
@@ -67,6 +67,6 @@ describe('Deployed mine gravity', () => {
 
     for (let f = 0; f < 60; f++) priv(gc).settleMines(1 / 60);
 
-    expect(priv(gc).m_mines[0].y).toBe(surf0); // no drift when the ground hasn't moved
+    expect(priv(gc).m_mineField.list()[0].y).toBe(surf0); // no drift when the ground hasn't moved
   });
 });

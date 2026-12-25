@@ -169,7 +169,7 @@ export class Room {
     return r.n > SERVER_MAX_MSG_PER_SEC;
   }
 
-  // ── HTTP: the WebSocket upgrade ────────────────────────────────────────────
+  // ---- HTTP: THE WEBSOCKET UPGRADE ---------------------------------------
   async fetch(req: Request): Promise<Response> {
     if (req.headers.get('Upgrade') !== 'websocket') {
       return new Response('expected a websocket upgrade', {status: 426});
@@ -186,7 +186,7 @@ export class Room {
     return new Response(null, {status: 101, webSocket: client});
   }
 
-  // ── State helpers ──────────────────────────────────────────────────────────
+  // ---- STATE HELPERS -----------------------------------------------------
   private async load(): Promise<RoomState> {
     return (await this.ctx.storage.get<RoomState>('room')) ?? freshState('');
   }
@@ -268,7 +268,7 @@ export class Room {
     if (ws) this.send(ws, {t: 'error', code, message});
   }
 
-  // ── Message handling ────────────────────────────────────────────────────────
+  // ---- MESSAGE HANDLING --------------------------------------------------
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
     // Drop a flooding socket's frame before it's parsed / loads storage / is re-broadcast to peers.
     if (this.overRate(ws)) return;

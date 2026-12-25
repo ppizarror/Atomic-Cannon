@@ -157,7 +157,7 @@ export interface UltraCtx {
   weights?: UltraWeights; // this bot's personality (defaults to ULTRA_WEIGHTS_DEFAULT when absent)
   rnd: () => number;
   // Optional enrichments. Each has a safe default so the planner still runs on a bare context
-  // (unit tests build one by hand); the controller always supplies them in a real match. ──
+  // (unit tests build one by hand); the controller always supplies them in a real match.
   allies?: UltraAlly[]; // living squadmates — splash on them is scored as a cost, never ignored
   threat?: UltraThreat; // the opposition read (arsenal + what they've been firing)
   focusX?: number; // world-x of the squad's agreed kill target — team focus fire converges here

@@ -156,10 +156,6 @@ export class CAudio {
     }
   }
 
-  isUnlocked(): boolean {
-    return this.m_unlocked;
-  }
-
   // ========================================================================
   // CONTEXT SUSPEND & RESUME
   // ========================================================================
@@ -398,10 +394,6 @@ export class CAudio {
   battleLost(): void {
     this.m_uiSfx.play(SFX.BATTLE_LOST, undefined, {throttle: false});
     void this.m_music.play(DEFEAT_MUSIC, false);
-  }
-
-  stopMusic(): void {
-    this.m_music.stop();
   }
 
   // ========================================================================

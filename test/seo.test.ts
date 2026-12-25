@@ -285,7 +285,9 @@ describe('browser tab title (per screen)', () => {
     const writes: string[] = [];
     Object.defineProperty(doc, 'title', {
       get: () => writes[writes.length - 1] ?? '',
-      set: (v: string) => void writes.push(v),
+      set: (v: string) => {
+        writes.push(v);
+      },
     });
     const handlers: Array<() => void> = [];
     const win = {

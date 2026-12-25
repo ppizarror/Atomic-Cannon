@@ -101,10 +101,6 @@ export class CCamera {
     return this.m_prevX !== this.m_x;
   }
 
-  isManualScroll(): boolean {
-    return this.m_manual;
-  }
-
   /** Hand control back to auto-follow (a new turn / a shot fired). */
   releaseManualScroll(): void {
     this.m_manual = false;

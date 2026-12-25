@@ -317,13 +317,6 @@ export class CShot {
   // COLLISION & POSITION
   // ========================================================================
 
-  checkTankCollision(tank: CTank): boolean {
-    if (!tank.isAlive()) return false;
-
-    const dist = tank.distanceTo(this.m_pos.x, this.m_pos.y);
-    return dist < tank.getHitRadius();
-  }
-
   getPosition(): Vec2 {
     return this.m_pos.clone();
   }

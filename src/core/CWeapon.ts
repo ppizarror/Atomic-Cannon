@@ -329,10 +329,6 @@ export class CWeapon {
     return this.m_def.blast ?? '';
   }
 
-  getTrailParticle(): string {
-    return this.m_def.trail ?? '';
-  }
-
   getFireSound(): string {
     return this.m_def.soundFire ?? '';
   }

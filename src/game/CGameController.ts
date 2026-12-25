@@ -10,7 +10,7 @@
 
 import {strings, fmt} from '../i18n';
 import {CLand} from '../core/CLand';
-import {makeCanvas2d, tryCanvas2d} from '../util/canvas';
+import {tryCanvas2d} from '../util/canvas';
 import {CTank, TEAM_COLORS, DEFAULT_TEAM_COLOR, PLAYER_TANKS} from '../core/CTank';
 import {Roster, ROSTER_HUMAN_SLOTS} from '../core/CRoster';
 import {MATCH_COUNTERS, type MatchCounter, type StatsDelta} from '../net/stats';
@@ -32,10 +32,7 @@ import {
 import {
   aiRestock,
   botFiniteStock,
-  isBeamWeapon,
-  isNukeWeapon,
   ownedWeaponIndices,
-  ultraFiniteOffense,
   ultraManageEconomy,
   ULTRA_SURROUND_RADIUS,
   type BotBuyCtx,
@@ -44,6 +41,18 @@ import {
 } from '../core/botEconomy';
 import {CCamera, CAMERA, type CameraBounds} from './CCamera';
 import {CHitMarkers} from './CHitMarkers';
+import {CHomingTelemetry} from './CHomingTelemetry';
+import {CUltraScout, type ScoutEnv} from './CUltraScout';
+import {CMineField, type Mine} from './CMineField';
+import {
+  drawAimArrow,
+  drawAimCross,
+  drawAimMarkers,
+  drawMoveBand,
+  drawMoveHint,
+  drawTurnIndicator,
+  type AimMarker,
+} from './aimIndicators';
 import {drawStars, drawWinnerFlag} from './CVictoryScene';
 import {CChatter, TAUNT, type ActiveTaunt} from './CChatter';
 export type {ActiveTaunt} from './CChatter';
@@ -71,23 +80,11 @@ import {
   type BotTurnCtx,
   moveWeaponIndices,
   pickMoveWeapon,
-  simulateShot,
 } from '../core/CBotAI';
-import {
-  NO_THREAT,
-  CBotUltraAI,
-  rangePowerCorrection,
-  ULTRA_PERSONALITIES,
-  ULTRA_PERSONALITY_NAMES,
-  type UltraAlly,
-  type UltraCtx,
-  type UltraThreat,
-  type UltraWeapon,
-  type UltraWeights,
-} from '../core/CBotUltraAI';
+import {CBotUltraAI} from '../core/CBotUltraAI';
 import {CAssetManager} from '../core/rendering/CAssetManager';
 import {getFont, type FontId} from '../core/rendering/BitmapFont';
-import {clamp, clamp01, deg2rad, rad2deg, TWO_PI, wrapIndex} from '../math/num';
+import {clamp, clamp01, deg2rad, rad2deg, wrapIndex} from '../math/num';
 import {Prng} from '../math/prng';
 import type {GameCommand} from '../net/commands';
 import type {MatchConfig} from '../net/protocol';
@@ -100,7 +97,6 @@ import {
   weaponDetonate,
   weaponFlyStep,
 } from '../core/weapons/WeaponBehavior';
-import {EXT_CODE, UTILITY_EXT} from '../core/weapons/ExtType';
 import {EXP, type ExpType, isNukeExp} from '../core/weapons/ExpType';
 import {CAudio} from '../audio/CAudio';
 import landData from '../data/land.json';
@@ -122,40 +118,6 @@ export enum EGameType {
   Rounds = 0,
   Deathmatch = 1,
   FastTest = 2,
-}
-
-/** A point on `path` at fraction `u` of its length, interpolated between neighbours. Paths from
- *  two different solves have different lengths (they are trajectory samples, and the flight gets
- *  shorter), so they can only be blended by fraction — index-wise would compare the middle of one
- *  arc against the end of another. */
-function samplePath(path: {x: number; y: number}[], u: number): {x: number; y: number} {
-  if (path.length === 1) return path[0];
-  const f = u * (path.length - 1);
-  const i = Math.min(path.length - 2, Math.floor(f));
-  const k = f - i;
-  const a = path[i],
-    b = path[i + 1];
-  return {x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k};
-}
-
-/** Blend two paths into `n` points, `t` of the way from `from` to `to`. An empty `from` (the very
- *  first solve) simply yields `to`. */
-function blendPaths(
-  from: {x: number; y: number}[],
-  to: {x: number; y: number}[],
-  t: number,
-  n: number,
-): {x: number; y: number}[] {
-  if (!to.length) return [];
-  if (!from.length || t >= 1) return to;
-  const out: {x: number; y: number}[] = [];
-  for (let i = 0; i < n; i++) {
-    const u = n === 1 ? 0 : i / (n - 1);
-    const a = samplePath(from, u),
-      b = samplePath(to, u);
-    out.push({x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t});
-  }
-  return out;
 }
 
 // ==========================================================================
@@ -267,39 +229,6 @@ export interface NetSnapshot {
 const BEAM_COLLAPSE_DELAY = 1;
 
 /**
- * Homing-round telemetry (extType 19) — the reachable-landing beam, the ground it lights, and the
- * lock reticle. Purely how the guided family is DRAWN; the guidance itself lives in
- * core/weapons/WeaponBehavior, and its per-weapon limits are stats on the weapon row.
- *
- * The COLOUR is not here: it comes from the weapon's own `blast`/`trail` particle via
- * `CWeapon.getColor()`, so a new guided round tints its beam, its lit ground and its reticle just
- * by naming a different effect in the data — and they can never drift from its actual trail.
- */
-const HOMING = {
-  /** How far past the landing points the beam is carried, ALONG its own direction of travel, so
-   *  its closing rim stays out of sight. It MUST follow the beam: dropping the edge straight down
-   *  instead runs the polygon's sides through a point below the landing arc, so they cross the
-   *  real surface short of where the round lands — beam and lit ground part company in X. */
-  FAN_SKIRT: 60,
-  /** The lit-ground wash: additive, so it brightens terrain rather than tinting it. Deliberately
-   *  near-subliminal — stronger and it stops reading as light and starts reading as paint. */
-  GLOW_ALPHA: 0.13,
-  /** …and how deep into the surface that wash reaches (px). */
-  GLOW_H: 7,
-  /** How far BELOW the target's anchor the reticle centres. `CTank.getPosition()` is the hull's
-   *  TOP edge (`terrainHeight - tankHeight`), not its middle, so centring on the raw anchor rides
-   *  half a tank high. tankHeight is 1.5x the hit radius, so half of it is 0.75x. */
-  LOCK_DROP: 0.75,
-  /** Reticle span as a multiple of the target's hit radius. 2.9 lands on the hull's own width
-   *  (SIZE.W 46 vs SIZE.R 16), so the brackets sit snugly around the vehicle. Both terms scale
-   *  with Player Size, so the fit holds at any tank size. */
-  LOCK_SPAN: 2.9,
-  /** Points the bounding trajectories are resampled to when blending between solves. Enough to
-   *  keep a long curve smooth; the paths themselves are already sparse samples. */
-  PATH_POINTS: 28,
-} as const;
-
-/**
  * Blast knockback: base impulse (px/s) for a reference-size blast at full damage, and the radius
  * that maps to ×1. The original scales the kick by the per-explosion size (not damage alone), so a
  * bigger crater shoves harder for equal life removed — a nuke launches a tank a shell only nudges.
@@ -315,11 +244,6 @@ const KICK = {
 /** Safety ceiling on live tracer ranging pins (they clear on the next shot; this only bounds a
  *  single turn's repeated tracer volleys). Well above any one volley's count. */
 const MAX_AIM_MARKERS = 16;
-
-/** Gravity (px/s²) a deployed mine falls under when the ground beneath it is carved away — so a
- *  mine left floating over a fresh hole drops onto the new surface instead of hanging in mid-air.
- *  Mirrors the tank fall in CTank.update(). */
-const MINE_GRAVITY = 400;
 
 /**
  * The world simulates at a FIXED logical resolution and the compositor stretches that scene to each
@@ -542,7 +466,6 @@ export class CGameController implements ShotWorld {
     // ShotFlying-entering shot that doesn't reassign it — a Death round — in ShotFlying forever)
     this.m_tanks = [];
     this.m_shots = [];
-    this.m_ghostShots = [];
     this.clearFieldState();
     // Drop any deferred actions queued by the PREVIOUS match — e.g. a still-running Explode-Losers
     // cascade or a queued bot turn. m_time is monotonic (never reset), so a leftover closure whose
@@ -679,11 +602,7 @@ export class CGameController implements ShotWorld {
     this.m_economy.bindCredits(ownTank);
     this.m_economy.reset(this.m_startCredits * perTeam); // squad-scaled purse (see per-tank seed above)
     this.m_botEconomy.clear(); // fresh bot inventories for the new match (re-created on first bot turn)
-    this.m_ultraShot.clear(); // fresh Ultra ranging memory
-    this.m_ultraPersonality.clear(); // re-draw Ultra personalities for the new match
-    this.m_ultraLastLife.clear();
-    this.m_friendlyDamage.clear(); // grudges don't carry into a new match — everyone starts trusted
-    this.m_ultraEnemyFire.clear(); // nor does what the other side threw in the last one
+    this.m_scout.reset(); // ranging, grudges and personalities don't carry into a new match
     for (const t of this.m_tanks) t.setCanBuy(true); // Buy Time: depot open at battle start
     // Randomize Turns (Gameplay): shuffle the turn queue once per battle. Never in a net
     // match — the server owns the order, and shuffle uses Math.random() (would desync).
@@ -855,7 +774,7 @@ export class CGameController implements ShotWorld {
    *  hit markers, crates, speech bubbles and the victory display. Cleared by both a fresh match
    *  (setupBattle) and the next battle of a war (nextBattle). */
   private clearFieldState(): void {
-    this.m_mines = [];
+    this.m_mineField.clear();
     this.m_aimMarkers = [];
     this.m_markers.clear();
     this.m_crateField.clear();
@@ -990,7 +909,6 @@ export class CGameController implements ShotWorld {
     if (GameConfig.changeWind === 3) this.updateWindDrift(dt);
     this.m_particles.update(dt, this.m_effWind);
     this.m_weather.update(dt, this.m_effWind);
-    this.updateGhostShots(dt); // spectator-only visual arcs (network match)
     if (this.m_screenFlash > 0) this.m_screenFlash = Math.max(0, this.m_screenFlash - dt / 0.6);
     this.updateMoveSound();
 
@@ -1052,7 +970,7 @@ export class CGameController implements ShotWorld {
     if (this.m_markers.hasAny()) return true; // damage numbers rising / blast rings fading
     if (this.m_crateField.hasAny()) return true; // crates falling/wobbling, pickup messages fading
     for (const s of this.m_shots) if (!s.isDead()) return true;
-    for (const m of this.m_mines) if (m.armed > 0) return true; // arming → colour flips
+    if (this.m_mineField.isArming()) return true; // arming → colour flips
     for (const t of this.m_tanks) if (t.isMoving() || t.isFalling() || t.isThrustingUp()) return true;
     return false;
   }
@@ -1452,7 +1370,7 @@ export class CGameController implements ShotWorld {
           this.m_gameState !== EGameState.Explosion &&
           this.m_gameState !== EGameState.BattleEnd
         ) {
-          this.drawTurnIndicator(ctx, tank);
+          drawTurnIndicator(ctx, this.m_assets.getSprite('gui/turn-arrow'), tank.getPosition(), this.m_time);
         }
       } else if (tank.m_bExploded && !tank.isAlive()) {
         // Draw wreckage for exploded but not yet cleaned up tanks
@@ -1473,7 +1391,8 @@ export class CGameController implements ShotWorld {
       });
     }
 
-    this.drawPlacedEntities(ctx);
+    this.m_mineField.draw(ctx, this.m_assets);
+    drawAimMarkers(ctx, this.m_aimMarkers, (text, x, y) => this.drawBmpCentered(ctx, 'beijing-16-out', text, x, y));
     this.m_crateField.draw(ctx, this.crateDrawEnv(ctx)); // supply crates (parachute wobble / landed on the slope)
     this.m_markers.drawCircles(ctx); // Show Blast Circles: explosion-radius rings
     this.drawMoveArea(ctx);
@@ -1496,7 +1415,7 @@ export class CGameController implements ShotWorld {
     this.m_smokeSink?.smokeEnd();
 
     // Homing telemetry UNDER the projectiles: the reachable-landing fan and the lock reticle.
-    this.drawHomingGuidance(ctx, alpha);
+    this.m_homingFx.draw(ctx, {shots: this.m_shots, land: this.m_land, assets: this.m_assets, alpha});
 
     // Active projectiles ON TOP of their own trail — so the missile sprite is
     // visible ahead of its exhaust+smoke, not buried under the fire head.
@@ -1512,15 +1431,6 @@ export class CGameController implements ShotWorld {
         const sprite = this.m_assets.getSprite(`weapons/${weapon.getBitmap()}`);
         shot.draw(ctx, weapon.getColor(), sprite?.bitmap ?? null, weapon.getSize(), alpha);
       }
-    }
-
-    // Spectator ghost arcs (network match) — the opponent's shot in flight, drawn
-    // exactly like a real projectile but purely visual.
-    for (const g of this.m_ghostShots) {
-      if (g.isDead()) continue;
-      const gw = getWeapon(g.getWeaponIndex() >= 0 ? g.getWeaponIndex() : this.m_currentWeaponIndex);
-      const sprite = this.m_assets.getSprite(`weapons/${gw.getBitmap()}`);
-      g.draw(ctx, gw.getColor(), sprite?.bitmap ?? null, gw.getSize(), alpha);
     }
 
     ctx.restore(); // end world-space camera transform → back to screen space
@@ -1698,56 +1608,6 @@ export class CGameController implements ShotWorld {
     ctx.restore();
   }
 
-  /** Mines, sentries and tracer markers placed on the field. */
-  private drawPlacedEntities(ctx: CanvasRenderingContext2D): void {
-    // Placed mines: the real spiked-mine sprite (weapons/mine.bmp), scaled to the
-    // weapon's display `size` like its in-flight projectile and sat on the ground.
-    for (const m of this.m_mines) {
-      const weapon = getWeapon(m.weaponIndex);
-      const sprite = this.m_assets.getSprite(`weapons/${weapon.getBitmap()}`);
-      if (sprite) {
-        const target = Math.max(6, weapon.getSize() * GameConfig.tankSizeScale);
-        const k = target / Math.max(sprite.width, sprite.height);
-        const dw = sprite.width * k,
-          dh = sprite.height * k;
-        ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(sprite.bitmap, Math.round(m.x - dw / 2), Math.round(m.y - dh + 2), dw, dh);
-      } else {
-        // Fallback until the sprite loads: a small dot.
-        ctx.fillStyle = '#b0b0b0';
-        ctx.beginPath();
-        ctx.arc(m.x, m.y - 4, 4, 0, TWO_PI);
-        ctx.fill();
-      }
-    }
-    // Tracer ranging markers: a persistent white pin at the impact with a centred NUMBER
-    // above it — the aim that round was fired on (see weaponDetonate), matching the
-    // original's numbered ranging label.
-    for (const mk of this.m_aimMarkers) {
-      ctx.save();
-      // white pin (stem + head) on a thin black backing so it reads over any terrain
-      ctx.strokeStyle = '#000';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.moveTo(mk.x, mk.y);
-      ctx.lineTo(mk.x, mk.y - 14);
-      ctx.stroke();
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-      ctx.fillStyle = '#fff';
-      ctx.beginPath();
-      ctx.arc(mk.x, mk.y - 14, 2.4, 0, TWO_PI);
-      ctx.fill();
-      if (mk.label) {
-        // Ranging number in the game's outlined bitmap font — its baked outline keeps
-        // it legible over any terrain.
-        this.drawBmpCentered(ctx, 'beijing-16-out', mk.label, mk.x, mk.y - 22);
-      }
-      ctx.restore();
-    }
-  }
-
   /** Blit a bitmap-font string centred at world (cx, cy) at native size. */
   private drawBmpCentered(
     ctx: CanvasRenderingContext2D,
@@ -1816,45 +1676,7 @@ export class CGameController implements ShotWorld {
     // pivot (pivot + 400). Deriving both from aimPoint() keeps them exactly together,
     // and also shows the whole-degree angle the shot actually commits to.
     const t = this.aimPoint(this.m_angle, this.m_power);
-    const dx = t.x - o.x,
-      dy = t.y - o.y;
-    const ang = Math.atan2(dy, dx);
-    // The whole shape scales with length (thickness too).
-    const L = Math.hypot(dx, dy);
-
-    // Block-arrow shape: base half 1, shaft-junction half 1.5, head half 4,
-    // junction at 10/15, tip at 15 — all in units of L/15.
-    const sh0 = L * (1 / 15); // base half-width
-    const sh1 = L * (1.5 / 15); // shaft-junction half-width
-    const hw = L * (4 / 15); // head half-width
-    const jn = L * (10 / 15); // shaft/head junction
-    const pts: [number, number][] = [
-      [0, -sh0],
-      [jn, -sh1],
-      [jn, -hw],
-      [L, 0],
-      [jn, hw],
-      [jn, sh1],
-      [0, sh0],
-    ];
-
-    ctx.save();
-    ctx.globalAlpha = 0.6;
-    ctx.translate(o.x, o.y);
-    ctx.rotate(ang);
-    ctx.beginPath();
-    ctx.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-    ctx.closePath();
-    ctx.lineJoin = 'round';
-    // Pure-green line (0x00ff00) over a black backing, no fill.
-    ctx.strokeStyle = '#000';
-    ctx.lineWidth = 3.5;
-    ctx.stroke();
-    ctx.strokeStyle = '#00ff00';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.restore();
+    drawAimArrow(ctx, o, t);
   }
 
   /**
@@ -1879,56 +1701,11 @@ export class CGameController implements ShotWorld {
 
     // Once FIRE arms placement, the band brightens and gains an outline (and a hint below) — the cue
     // to click a spot inside it; before that it's a faint preview of where the tank may go.
-    const placing = this.m_movePlacing;
-    ctx.save();
-    ctx.globalAlpha = placing ? 0.42 : 0.2;
-    ctx.fillStyle = '#00ff00';
-    ctx.beginPath();
-    ctx.moveTo(x0, this.m_land.getHeightAt(x0));
-    for (let x = x0; x <= x1; x++) ctx.lineTo(x, this.m_land.getHeightAt(x)); // along the surface
-    for (let x = x1; x >= x0; x--) ctx.lineTo(x, this.m_land.getHeightAt(x) - 26); // up 26px = the band
-    ctx.closePath();
-    ctx.fill();
-    if (placing) {
-      ctx.globalAlpha = 0.95;
-      ctx.strokeStyle = '#b6ffb6';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    if (placing) this.drawMoveHint(ctx, x0, x1, tx);
-  }
-
-  /** The "click to move here" hint that follows the pointer while placing a Move. Drawn as a small
-   *  captioned chip above the terrain at the cursor column (clamped to the band). */
-  private drawMoveHint(ctx: CanvasRenderingContext2D, x0: number, x1: number, tankX: number): void {
-    const cx = this.m_mouse.x >= 0 ? clamp(this.m_mouse.x, x0, x1) : tankX;
-    const surfY = this.m_land.getHeightAt(Math.round(cx));
-    const label = strings.value.game.moveHint;
-    ctx.save();
-    ctx.font = '11px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    const w = ctx.measureText(label).width + 14;
-    const boxY = surfY - 44;
-    ctx.globalAlpha = 0.85;
-    ctx.fillStyle = '#0a2a0a';
-    ctx.strokeStyle = '#b6ffb6';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.rect(cx - w / 2, boxY - 9, w, 18);
-    ctx.fill();
-    ctx.stroke();
-    // A downward marker line from the chip to the destination surface.
-    ctx.beginPath();
-    ctx.moveTo(cx, boxY + 9);
-    ctx.lineTo(cx, surfY - 2);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = '#e8ffe8';
-    ctx.fillText(label, cx, boxY);
-    ctx.restore();
+    drawMoveBand(ctx, {x0, x1, groundAt: x => this.m_land.getHeightAt(x), placing: this.m_movePlacing});
+    if (!this.m_movePlacing) return;
+    // The hint rides the cursor column, clamped to the band; with no pointer it sits over the tank.
+    const cx = this.m_mouse.x >= 0 ? clamp(this.m_mouse.x, x0, x1) : tx;
+    drawMoveHint(ctx, cx, this.m_land.getHeightAt(Math.round(cx)));
   }
 
   /** Is the human currently placing a Move (FIRE armed, awaiting a click on the band)? */
@@ -1995,39 +1772,7 @@ export class CGameController implements ShotWorld {
     // The "target turret" reticle sprite, centred on the aim point.
     // Falls back to a drawn white/grey "+" until the sprite has loaded.
     const sprite = this.m_assets.getSprite('gui/target');
-    const cross = (p: Vec2, alpha: number) => {
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.imageSmoothingEnabled = false;
-      if (sprite) {
-        const s = 13;
-        ctx.drawImage(sprite.bitmap, Math.round(p.x - s / 2), Math.round(p.y - s / 2), s, s);
-      } else {
-        const arm = 6,
-          gap = 2;
-        const path = () => {
-          ctx.beginPath();
-          ctx.moveTo(p.x - arm, p.y);
-          ctx.lineTo(p.x - gap, p.y);
-          ctx.moveTo(p.x + gap, p.y);
-          ctx.lineTo(p.x + arm, p.y);
-          ctx.moveTo(p.x, p.y - arm);
-          ctx.lineTo(p.x, p.y - gap);
-          ctx.moveTo(p.x, p.y + gap);
-          ctx.lineTo(p.x, p.y + arm);
-        };
-        ctx.lineJoin = 'round';
-        ctx.strokeStyle = '#000';
-        ctx.lineWidth = 2.5;
-        path();
-        ctx.stroke();
-        ctx.strokeStyle = '#e6e6e6';
-        ctx.lineWidth = 1;
-        path();
-        ctx.stroke();
-      }
-      ctx.restore();
-    };
+    const cross = (p: Vec2, alpha: number) => drawAimCross(ctx, sprite, p, alpha);
 
     // Faded marker at the turn's initial power/angle (Graphics → Show Last Aim).
     if (GameConfig.showLastAim) cross(this.aimPoint(this.m_turnStartAngle, this.m_turnStartPower), 0.35);
@@ -2154,27 +1899,8 @@ export class CGameController implements ShotWorld {
    */
   private detonateCrate(c: Crate, tank: CTank): void {
     const w = getWeapon(c.weaponIndex);
-    const r = this.scaledBlastRadius(w);
     this.m_audio?.hit(w.getHitSound(), c.x); // the weapon's impact sound, not the pickup chime
-    this.explode(
-      c.x,
-      c.y,
-      1.3,
-      w.getColor(),
-      r,
-      w.isNuclear(),
-      w.getBlastParticle(),
-      w.getExpType(),
-      w.getExpBitmap(),
-      w.getEarth() > 0,
-      w.isCleaner(),
-    );
-    // Same shake rule as a mine: reserved for bomb/nuke-scale blasts, and option-gated.
-    if (GameConfig.cameraShake && w.isBigBlast(w.getRadius()))
-      this.shake(w.isNukeClass() ? 16 : 8, w.isNukeClass() ? 1.0 : 0.3);
-    this.m_land.carveDiscCollapse(Math.floor(c.x), Math.floor(c.y), r, true, false, true);
-    const crackle = w.getCrackle();
-    if (crackle > 0) this.m_land.scorch(Math.floor(c.x), Math.floor(c.y), Math.round(r * (0.4 + crackle * 0.85)));
+    this.detonateCharge(w, c.x, c.y);
     // Direct hit on the opener, through the usual shield → armor pipeline (the original passes its
     // damage straight to the tank's hit routine with the piercing flag clear).
     const removed = tank.hit(w.getDamage(), false);
@@ -2193,39 +1919,6 @@ export class CGameController implements ShotWorld {
     const human = this.m_tanks.find(t => t.isHuman()) ?? this.m_tanks[0];
     const forced = (['weapon', 'credits', 'health', 'bomb'] as const).find(k => k === kind);
     if (human) this.addCrate(human.getPosition().x, forced);
-  }
-
-  private drawTurnIndicator(ctx: CanvasRenderingContext2D, tank: CTank): void {
-    const pos = tank.getPosition();
-    const sprite = this.m_assets.getSprite('gui/turn-arrow');
-
-    // Draw the green triangle sprite so its bottom tip points at (x, y).
-    const drawTri = (x: number, y: number, alpha: number) => {
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.imageSmoothingEnabled = false;
-      if (sprite) {
-        const w = 16,
-          h = 16;
-        ctx.drawImage(sprite.bitmap, x - w / 2, y - h, w, h);
-      } else {
-        ctx.fillStyle = '#22e04a';
-        ctx.strokeStyle = '#0a3a12';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(x - 9, y - 12);
-        ctx.lineTo(x + 9, y - 12);
-        ctx.lineTo(x, y);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      }
-      ctx.restore();
-    };
-
-    // A single green triangle bouncing over the tank's current position.
-    const bob = Math.abs(Math.sin(this.m_time * 4)) * 8;
-    drawTri(pos.x, pos.y - 5 - bob, 1);
   }
 
   // ========================================================================
@@ -2440,10 +2133,9 @@ export class CGameController implements ShotWorld {
         // still unset), so the landing always pairs with the power that was actually fired — no in-air
         // airburst/apex detonation and no stale cross-shot data corrupt the read.
         const owner = shot.getOwner();
-        const rec = owner && this.m_ultraShot.get(owner);
-        if (rec && rec.landedX === undefined && shot.getGeneration() === 0) {
+        if (owner && shot.getGeneration() === 0) {
           const p = shot.getPosition();
-          if (p.y >= this.m_land.getHeightAt(Math.floor(p.x)) - 4) rec.landedX = p.x;
+          if (p.y >= this.m_land.getHeightAt(Math.floor(p.x)) - 4) this.m_scout.noteLanding(owner, p.x);
         }
         weaponDetonate(shot, weapon, this);
       } else if (action === 'consumed') shot.kill();
@@ -2590,186 +2282,6 @@ export class CGameController implements ShotWorld {
     return img;
   }
 
-  /** The lock reticle, recoloured once per colour and cached. `target player.bmp` is dark grey on
-   *  black — as shipped it reads as a smudge over terrain and vanishes against sky, so the
-   *  brackets are repainted in the firing weapon's own colour (`source-in` over the keyed art
-   *  keeps the shape and its alpha). Keyed by colour because that now comes from the weapon data,
-   *  so two guided rounds in flight can legitimately want different ones. Built lazily: the sprite
-   *  only exists once the asset has decoded. */
-  private homingLockSprite(color: string): CanvasImageSource | null {
-    const hit = this.m_homingLock.get(color);
-    if (hit) return hit;
-    const src = this.m_assets.getSprite('gui/target-player');
-    if (!src) return null;
-    const w = (src.bitmap as {width: number}).width;
-    const h = (src.bitmap as {height: number}).height;
-    const {cv, ctx} = makeCanvas2d(w, h);
-    ctx.drawImage(src.bitmap, 0, 0);
-    ctx.globalCompositeOperation = 'source-in';
-    ctx.fillStyle = color;
-    ctx.fillRect(0, 0, w, h);
-    this.m_homingLock.set(color, cv);
-    return cv;
-  }
-
-  /**
-   * A guided round's telemetry, drawn only while one is in the air and only after it relights:
-   *
-   *  • the REACHABLE FAN — where the missile could still put itself across its whole authority
-   *    band. Widest at the apex, closing as the descent runs out of time to turn, so it reads as
-   *    "this much correction is left".
-   *  • the SURFACE GLOW — the ground inside that spread lit faintly, as if the fan were falling on
-   *    it. Almost subliminal, but it is what stops the wedge looking like a flat decal pasted over
-   *    the scene.
-   *  • the LOCK — `target player.bmp` boxing the tank being steered at. It moves if the round
-   *    re-targets mid-fall, which is the point of showing it at all.
-   *
-   * The wedge is a GRADIENT that fades out below the landing line, and its far edge is carried
-   * under the terrain: a flat-alpha polygon ends on a hard rim exactly where the eye is already
-   * looking, and the outline reads as a drawn border rather than a volume of light.
-   */
-  private drawHomingGuidance(ctx: CanvasRenderingContext2D, alpha: number): void {
-    for (const shot of this.m_shots) {
-      // Telemetry belongs to STEERING, not to the motor: past the apex the sustainer is always
-      // lit, but with nobody being chased there is no band to draw and no lock to paint.
-      if (shot.isDead() || !shot.homingTarget) continue;
-      const weapon = getWeapon(shot.getWeaponIndex());
-      if (weapon.getExtType() !== EXT.HOMING) continue;
-      // Straight from the weapon's `blast`/`trail` effect, so the telemetry is the round's own
-      // colour rather than a house cyan every guided weapon would be stuck with.
-      const color = weapon.getColor();
-      const lock = this.homingLockSprite(color);
-      // The RENDER position, not the sim one: the sprite is drawn interpolated, so anchoring the
-      // shaft to the raw sim position leaves it lagging the missile by up to a full step.
-      const p = shot.renderPosition(alpha);
-      // Guidance re-solves ten times a second, so the raw arrays hold still for 100 ms and then
-      // jump — the band alone reading as a 10 fps game. Sweep from the previous solve to the
-      // current one across that window instead; the geometry is smooth without paying for more
-      // solves, at the cost of the band trailing the truth by up to one interval.
-      const blend = shot.homingFanT;
-      const fan = blendPaths(shot.homingFanPrev, shot.homingFan, blend, shot.homingFan.length);
-      const L = blendPaths(shot.homingFanLPrev, shot.homingFanL, blend, HOMING.PATH_POINTS);
-      const R = blendPaths(shot.homingFanRPrev, shot.homingFanR, blend, HOMING.PATH_POINTS);
-
-      if (fan.length > 1) {
-        // The region is bounded by the two EXTREME trajectories and the landing arc between
-        // them, walked along the real curves — not chords from the missile, which dive into any
-        // ground that rises in between and get clipped short of the very landing points they span.
-        // Carried ALONG the beam (missile -> landing point), never straight down.
-        const skirt = (q: {x: number; y: number}) => {
-          const dx = q.x - p.x,
-            dy = q.y - p.y;
-          const d = Math.hypot(dx, dy) || 1;
-          return {x: q.x + (dx / d) * HOMING.FAN_SKIRT, y: q.y + (dy / d) * HOMING.FAN_SKIRT};
-        };
-        const far = fan.reduce((a, b) => a + b.y, 0) / fan.length;
-        const fanX0 = Math.min(...fan.map(f => f.x));
-        const fanX1 = Math.max(...fan.map(f => f.x));
-        const grad = ctx.createLinearGradient(p.x, p.y, p.x, far);
-        // Lit from the nozzle down. Starting at zero and fading in made the beam appear to begin
-        // in mid-air, detached from the missile it belongs to.
-        grad.addColorStop(0, `${color}30`);
-        grad.addColorStop(0.55, `${color}34`);
-        grad.addColorStop(0.9, `${color}2e`);
-        grad.addColorStop(1, `${color}12`); // still lit AT the ground it lands on
-        ctx.save();
-        // Clip to what the missile can actually SEE.
-        const allX = [p.x, ...fan.map(f => f.x), ...L.map(q => q.x), ...R.map(q => q.x)];
-        const cx0 = Math.max(0, Math.floor(Math.min(...allX)) - 4);
-        const cx1 = Math.min(this.m_land.width - 1, Math.ceil(Math.max(...allX)) + 4);
-        const STEP = 2;
-        const horizon: {x: number; y: number; lit: boolean}[] = [];
-        const sweep = (from: number, to: number, dir: number) => {
-          let runMin = Infinity;
-          const out: {x: number; y: number; lit: boolean}[] = [];
-          for (let x = from; dir > 0 ? x <= to : x >= to; x += dir * STEP) {
-            const cx = Math.min(this.m_land.width - 1, Math.max(0, Math.round(x)));
-            const d = Math.abs(x - p.x);
-            const h = this.m_land.getHeightAt(cx);
-            const slope = d < 1 ? Infinity : (h - p.y) / d;
-            const lit = slope <= runMin;
-            if (lit) runMin = slope;
-            out.push({x, y: d < 1 ? h : p.y + runMin * d, lit});
-          }
-          return out;
-        };
-        // Left half is swept back toward the missile so the assembled path runs cx0 -> cx1.
-        horizon.push(...sweep(Math.min(p.x, cx1), cx0, -1).reverse());
-        horizon.push(...sweep(Math.max(p.x, cx0), cx1, 1));
-        ctx.beginPath();
-        ctx.moveTo(cx0, -4000);
-        for (const q of horizon) ctx.lineTo(q.x, q.y);
-        ctx.lineTo(cx1, -4000);
-        ctx.closePath();
-        ctx.clip();
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-        for (const q of L) ctx.lineTo(q.x, q.y);
-        ctx.lineTo(skirt(fan[0]).x, skirt(fan[0]).y);
-        for (let i = 1; i < fan.length; i++) {
-          const a = skirt(fan[i - 1]),
-            b = skirt(fan[i]);
-          ctx.quadraticCurveTo(a.x, a.y, (a.x + b.x) / 2, (a.y + b.y) / 2);
-        }
-        ctx.lineTo(skirt(fan[fan.length - 1]).x, skirt(fan[fan.length - 1]).y);
-        for (let i = R.length - 1; i >= 0; i--) ctx.lineTo(R[i].x, R[i].y);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-
-        // The lit ground: a thin additive wash hugging the surface, so terrain under the shaft
-        // brightens instead of merely being tinted through. Driven by the SAME horizon sweep as
-        // the clip — a column the beam cannot see must not glow, or the shadow is contradicted by
-        // a lit strip running straight through it.
-        ctx.save();
-        ctx.globalCompositeOperation = 'lighter';
-        ctx.globalAlpha = HOMING.GLOW_ALPHA;
-        ctx.fillStyle = color;
-        const inSpan = (x: number) => x >= fanX0 && x <= fanX1;
-        let run: {x: number; y: number}[] = [];
-        const flush = () => {
-          if (run.length > 1) {
-            ctx.beginPath();
-            ctx.moveTo(run[0].x, run[0].y);
-            for (const q of run) ctx.lineTo(q.x, q.y);
-            for (let i = run.length - 1; i >= 0; i--) ctx.lineTo(run[i].x, run[i].y + HOMING.GLOW_H);
-            ctx.closePath();
-            ctx.fill();
-          }
-          run = [];
-        };
-        for (const q of horizon) {
-          if (q.lit && inSpan(q.x)) run.push({x: q.x, y: q.y});
-          else flush();
-        }
-        flush();
-        ctx.restore();
-      }
-
-      // The lock, sized to BOX the hull rather than sit on the turret, pulsing gently so it reads
-      // as live tracking rather than a decal.
-      const t = shot.homingTarget;
-      if (t?.isAlive()) {
-        const tp = t.getPosition();
-        const r = t.getHitRadius();
-        const s = r * HOMING.LOCK_SPAN + Math.sin(shot.getAge() * 9) * 1.5;
-        const cy = tp.y + r * HOMING.LOCK_DROP; // anchor is the hull TOP — drop to its middle
-        ctx.save();
-        ctx.globalAlpha = 0.55;
-        ctx.imageSmoothingEnabled = false;
-        if (lock) {
-          ctx.drawImage(lock, Math.round(tp.x - s / 2), Math.round(cy - s / 2), s, s);
-        } else {
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(tp.x - s / 2, cy - s / 2, s, s);
-        }
-        ctx.restore();
-      }
-    }
-  }
-
   aimMarker(x: number, y: number, label?: string): void {
     this.m_aimMarkers.push({x, y, label});
     // Hard ceiling so a turn of repeated tracer volleys can never grow the list
@@ -2780,8 +2292,7 @@ export class CGameController implements ShotWorld {
   }
 
   deployMine(x: number, y: number, owner: CTank | null, weaponIndex: number): void {
-    // Arms after a short delay so it doesn't trigger on the tank that laid it.
-    this.m_mines.push({x, y, vy: 0, owner, weaponIndex, armed: 0.6});
+    this.m_mineField.deploy(x, y, owner, weaponIndex);
     this.markDirty();
   }
 
@@ -2827,84 +2338,69 @@ export class CGameController implements ShotWorld {
     this.markDirty();
   }
 
-  /**
-   * Keep deployed mines glued to the terrain: when the ground under a mine is carved away (an
-   * explosion or cleaner digs a hole), the mine falls under gravity onto the new surface instead of
-   * floating where it was laid — mirroring how a tank re-settles in CTank.update(). Called every
-   * frame the mines are live, including during shot resolution so a mine drops in step with the
-   * hole being dug (alongside the tank settling in updateShotInFlight).
-   */
-  private settleMines(dt: number): void {
-    for (const m of this.m_mines) {
-      const surf = this.m_land.getHeightAt(Math.floor(m.x));
-      if (m.y < surf - 0.5) {
-        // Airborne over a fresh hole — fall onto the new surface.
-        m.vy += MINE_GRAVITY * dt;
-        m.y += m.vy * dt;
-        if (m.vy >= 0 && m.y >= surf) {
-          m.y = surf;
-          m.vy = 0;
-        }
-        this.markDirty();
-      } else {
-        // Resting on the surface — stay glued to it as the terrain deforms.
-        if (m.y !== surf) this.markDirty();
-        m.y = surf;
-        m.vy = 0;
-      }
-    }
+  /** Step the mine field, and detonate any mine it reports a tank standing on. */
+  private updateMines(dt: number): void {
+    const moved = this.m_mineField.update(dt, {
+      groundAt: x => this.m_land.getHeightAt(x),
+      tanks: this.m_tanks,
+      onTrigger: m => this.detonateMine(m),
+    });
+    if (moved) this.markDirty();
   }
 
-  private updateMines(dt: number): void {
-    this.settleMines(dt);
-    for (let i = this.m_mines.length - 1; i >= 0; i--) {
-      const m = this.m_mines[i];
-      if (m.armed > 0) {
-        m.armed -= dt;
-        continue;
-      }
-      const near = this.m_tanks.find(t => t.isAlive() && t.distanceTo(m.x, m.y) < 20);
-      if (!near) continue;
-      const w = getWeapon(m.weaponIndex);
-      this.m_mines.splice(i, 1);
-      // Scale the mine blast by Explosion Size × resolution, exactly like a fired shot — the raw
-      // weapon radius would ignore both the setting and the resolution scale.
-      const mineR = this.scaledBlastRadius(w);
-      this.explode(
-        m.x,
-        m.y,
-        1.3,
-        w.getColor(),
-        mineR,
-        w.isNuclear(),
-        w.getBlastParticle(),
-        w.getExpType(),
-        w.getExpBitmap(),
-        w.getEarth() > 0,
-        w.isCleaner(),
-      );
-      // Only big mines shake the camera (see weaponDetonate — shake is reserved for
-      // bomb/nuke-scale blasts; a small proximity charge just pops). A nuke mine gets the longer
-      // rumble that outlasts its full-screen white-out (a short shake plays out behind it, unseen).
-      // Gated on the Camera Shake option (a port embellishment, not in the original).
-      if (GameConfig.cameraShake && w.isBigBlast(w.getRadius()))
-        this.shake(w.isNukeClass() ? 16 : 8, w.isNukeClass() ? 1.0 : 0.3);
-      // Unified crater: disc + gravity collapse (never strip the column) + soil-coated face.
-      this.m_land.carveDiscCollapse(Math.floor(m.x), Math.floor(m.y), mineR, true, false, true);
-      // Scorch is crackle-gated + scaled, matching weaponDetonate (a clean charge leaves no burn).
-      const mineCrackle = w.getCrackle();
-      if (mineCrackle > 0)
-        this.m_land.scorch(Math.floor(m.x), Math.floor(m.y), Math.round(mineR * (0.4 + mineCrackle * 0.85)));
-      this.applyBlast(
-        new Vec2(m.x, m.y),
-        mineR,
-        w.getDamage(),
-        m.owner,
-        false,
-        w.isRadioactive(),
-        0.5 * w.getSize(), // same inner full-damage core as a normal detonation
-      );
-    }
+  /** Let the mines drop with the ground while a shot is still resolving. */
+  private settleMines(dt: number): void {
+    if (this.m_mineField.settle(dt, x => this.m_land.getHeightAt(x))) this.markDirty();
+  }
+
+  /** A mine goes off under a tank: the blast, then area damage credited to whoever laid it. */
+  private detonateMine(m: Mine): void {
+    const w = getWeapon(m.weaponIndex);
+    const r = this.detonateCharge(w, m.x, m.y);
+    this.applyBlast(
+      new Vec2(m.x, m.y),
+      r,
+      w.getDamage(),
+      m.owner,
+      false,
+      w.isRadioactive(),
+      0.5 * w.getSize(), // same inner full-damage core as a normal detonation
+    );
+  }
+
+  /**
+   * The blast of a charge that was already lying on the field (a mine, a bomb crate): fireball,
+   * shake, crater and scorch. No damage — the two differ on who gets hurt, so each applies its own.
+   * Returns the blast radius, scaled by Explosion Size × resolution exactly like a fired shot; the
+   * raw weapon radius would ignore both.
+   */
+  private detonateCharge(w: CWeapon, x: number, y: number): number {
+    const r = this.scaledBlastRadius(w);
+    this.explode(
+      x,
+      y,
+      1.3,
+      w.getColor(),
+      r,
+      w.isNuclear(),
+      w.getBlastParticle(),
+      w.getExpType(),
+      w.getExpBitmap(),
+      w.getEarth() > 0,
+      w.isCleaner(),
+    );
+    // Only big charges shake the camera (see weaponDetonate — shake is reserved for
+    // bomb/nuke-scale blasts; a small proximity charge just pops). A nuke gets the longer
+    // rumble that outlasts its full-screen white-out (a short shake plays out behind it, unseen).
+    // Gated on the Camera Shake option (a port embellishment, not in the original).
+    if (GameConfig.cameraShake && w.isBigBlast(w.getRadius()))
+      this.shake(w.isNukeClass() ? 16 : 8, w.isNukeClass() ? 1.0 : 0.3);
+    // Unified crater: disc + gravity collapse (never strip the column) + soil-coated face.
+    this.m_land.carveDiscCollapse(Math.floor(x), Math.floor(y), r, true, false, true);
+    // Scorch is crackle-gated + scaled, matching weaponDetonate (a clean charge leaves no burn).
+    const crackle = w.getCrackle();
+    if (crackle > 0) this.m_land.scorch(Math.floor(x), Math.floor(y), Math.round(r * (0.4 + crackle * 0.85)));
+    return r;
   }
 
   /**
@@ -3108,8 +2604,7 @@ export class CGameController implements ShotWorld {
     if (friendly) {
       // Ledger it (self-damage excepted — blowing yourself up is clumsy, not treachery). Squadmates
       // read this and stop extending the benefit of the doubt; see the planner's `hostility`.
-      if (shooter !== victim)
-        this.m_friendlyDamage.set(shooter, (this.m_friendlyDamage.get(shooter) ?? 0) + lifeRemoved);
+      if (shooter !== victim) this.m_scout.noteFriendlyFire(shooter, lifeRemoved);
       return;
     }
     shooter.addCredits(lifeRemoved * this.m_creditDamage);
@@ -3784,7 +3279,7 @@ export class CGameController implements ShotWorld {
     this.m_stats.weaponsFired++;
     if (weapon.isNuclear()) this.m_stats.nukesFired++;
     // Log what this side just threw, so their opponents can read intent (Ultra threat model).
-    this.ultraNoteEnemyShot(tank, this.m_currentWeaponIndex);
+    this.m_scout.noteShot(tank, this.m_currentWeaponIndex);
 
     if (chargeAmmo) this.economyFor(tank).consume(this.m_currentWeaponIndex);
 
@@ -4162,11 +3657,6 @@ export class CGameController implements ShotWorld {
     return this.m_tanks.filter(t => t.isAlive() && t.getTeamId() !== tank.getTeamId());
   }
 
-  /** Living SQUADMATES of `tank` — its own team, itself excluded. */
-  private alliesOf(tank: CTank): CTank[] {
-    return this.m_tanks.filter(t => t !== tank && t.isAlive() && !t.isSentry() && t.getTeamId() === tank.getTeamId());
-  }
-
   /** A tank's standing in the race the battle is actually scored on — the same measure
    *  {@link getLeadingTeam} ranks teams by, so a bot judging "who's winning" reads the real board. */
   private tankScore(t: CTank): number {
@@ -4265,11 +3755,12 @@ export class CGameController implements ShotWorld {
    *  most 16 tanks once per bot turn, so it is computed up front here rather than threaded through
    *  as a thunk. */
   private ultraBuyCtx(tank: CTank, econ: CEconomy): UltraBuyCtx {
+    const env = this.scoutEnv();
     return {
       ...this.botBuyCtx(tank, econ),
       onRadiation: !!this.m_land.radiationAt(Math.floor(tank.getPosition().x)),
-      threat: this.ultraThreatAgainst(tank),
-      enemiesNear: this.ultraEnemiesWithin(tank, ULTRA_SURROUND_RADIUS),
+      threat: this.m_scout.threatAgainst(tank, env),
+      enemiesNear: this.m_scout.enemiesWithin(tank, ULTRA_SURROUND_RADIUS, env),
     };
   }
 
@@ -4533,7 +4024,7 @@ export class CGameController implements ShotWorld {
   }
 
   /**
-   * ULTRA turn: marshal the world into an {@link UltraCtx}, let the pure planner pick the single
+   * ULTRA turn: have the scout read the world, let the pure planner pick the single
    * best action (fire / crate grab / radiation flee / reposition / self-buff), and execute it.
    */
   private executeUltraTurn(botTank: CTank): void {
@@ -4544,13 +4035,13 @@ export class CGameController implements ShotWorld {
       return;
     }
 
-    const ctx = this.buildUltraCtx(botTank, enemies);
-    const plan = this.m_ultraBot.planTurn(ctx);
+    const env = this.scoutEnv();
+    const plan = this.m_ultraBot.planTurn(this.m_scout.buildCtx(botTank, enemies, env));
 
     if (plan.action === 'move') {
       // Drive to the planned spot with a Move utility (grab a crate / flee radiation / reposition).
       // Moving changes the firing geometry, so the old ranging memory is stale — drop it.
-      this.m_ultraShot.delete(botTank);
+      this.m_scout.forgetRange(botTank);
       const moveWi = this.bestMoveWeaponIndex();
       if (moveWi >= 0) this.setCurrentWeapon(botTank, moveWi);
       this.startTankMove(botTank, plan.destX);
@@ -4570,9 +4061,9 @@ export class CGameController implements ShotWorld {
       // converges (a different weapon or a fresh solver angle each turn would scatter the landing and it
       // could never dial in). A new target starts fresh with the planner's explored pick. The record's
       // landedX is unset so this shot's own landing pairs with the aim just fired.
-      const aim = this.ultraRangedAim(botTank, plan);
+      const aim = this.m_scout.rangedAim(botTank, plan, env);
       this.setCurrentWeapon(botTank, aim.weaponIndex);
-      this.m_ultraShot.set(botTank, {
+      this.m_scout.recordShot(botTank, {
         targetX: plan.targetX,
         weapon: aim.weaponIndex,
         angle: aim.angleDeg,
@@ -4589,109 +4080,28 @@ export class CGameController implements ShotWorld {
     this.schedule(CGameController.BOT_FIRE_DELAY, () => this.requestFire()); // wind up the reload bar for AI too
   }
 
-  // Ranging correction tuning.
-  private static readonly RANGE_TARGET_TOL = 110; // "same target" if the aim point moved < this (px) — wide enough that a near-miss's kickback nudge doesn't reset the ranging
-  private static readonly RANGE_HIT_TOL = 18; // a landing within this of the target counts as a hit
-  private static readonly RANGE_BLOCKED_TOL = 120; // locked arc falling >this SHORT of the target = wall in the way → re-solve
-  // Damped: the physics estimate (range ∝ power²) under-reads the true sensitivity at long range, so
-  // gain 0.9 over-corrected ~1.7× and the shots oscillated. Half-stepping converges instead of ringing.
-  private static readonly RANGE_GAIN = 0.5; // fraction of the physics-estimated correction to apply
-
-  /**
-   * Correct a shot's power from the LAST shot's observed landing (Ultra ranging). The solver is
-   * drift-blind and returns the same power every turn, so a shot that overshoots would loop forever;
-   * here the bot walks it in like a human — overshoot ⇒ less power, undershoot ⇒ more. The correction
-   * is taken off the power ACTUALLY FIRED last turn (not the solver's fresh value), so it accumulates
-   * and converges (Newton-style: range ∝ power², so dPower ≈ power/(2·range) · missAlongRange).
-   */
-  private ultraRangedAim(
-    botTank: CTank,
-    plan: {targetX: number; weaponIndex: number; angleDeg: number; power: number},
-  ): {weaponIndex: number; angleDeg: number; power: number} {
-    // Beams are hitscan STRAIGHT rays — never arced or ranged. Fire exactly as the planner aimed
-    // (straight at the target, full power); reusing a ballistic record's angle would bend the ray.
-    if (isBeamWeapon(plan.weaponIndex))
-      return {weaponIndex: plan.weaponIndex, angleDeg: plan.angleDeg, power: plan.power};
-    // A SELF-targeted round (the planner's clean-self / dig-blast: fired near-vertically at our OWN
-    // column to clear the dirt burying us) isn't a ranged shot at an enemy. An enemy standing close by
-    // would put a stale ranging record within RANGE_TARGET_TOL of our own x and bend the dig into a
-    // sideways arc that never frees the tank — so fire it exactly as planned.
-    if (Math.abs(plan.targetX - botTank.getPosition().x) < 1)
-      return {weaponIndex: plan.weaponIndex, angleDeg: plan.angleDeg, power: plan.power};
-    const rec = this.m_ultraShot.get(botTank);
-    const sameTarget = rec && Math.abs(rec.targetX - plan.targetX) <= CGameController.RANGE_TARGET_TOL;
-
-    // WALK IT IN: same target + a recorded landing → LOCK the angle we last fired and correct only the
-    // POWER off the observed miss (overshoot ⇒ less, short ⇒ more). This is the empirical feedback the
-    // solver can't do (it re-solves blind each turn and repeats its systematic error). We keep the angle
-    // constant so the power↔range relation is consistent and converges — bestAim's own angle wobbles
-    // turn to turn on rough terrain, which is why gating on it never corrected. BUT first VERIFY the
-    // locked arc still reaches: if a wall has grown and it now falls way SHORT, drop to bestAim's fresh
-    // pair (which arcs over it) instead of ploughing into the hill.
-    if (rec && sameTarget && rec.landedX !== undefined) {
-      const power = rangePowerCorrection({
-        selfX: botTank.getPosition().x,
-        targetX: plan.targetX,
-        lastPower: rec.power,
-        landedX: rec.landedX,
-        hitTol: CGameController.RANGE_HIT_TOL,
-        gain: CGameController.RANGE_GAIN,
-      });
-      const origin = botTank.muzzleForAngle(rec.angle);
-      const field = this.aimField();
-      const sim = simulateShot(
-        origin,
-        rec.angle,
-        power,
-        this.m_wind,
-        field,
-        {x: plan.targetX, y: origin.y},
-        this.m_gustT + CGameController.BOT_FIRE_DELAY,
-      );
-      const dir = Math.sign(plan.targetX - botTank.getPosition().x) || 1;
-      const shortfall = (plan.targetX - sim.hitX) * dir; // >0 = lands on the near side of the target
-      if (shortfall < CGameController.RANGE_BLOCKED_TOL)
-        // reaches (or overshoots — the correction fixes that)
-        return {weaponIndex: plan.weaponIndex, angleDeg: rec.angle, power};
-      // else the locked arc is blocked short → fall through to bestAim's fresh terrain-aware pair.
-    }
-
-    // FRESH pair (new target, changed terrain, or first shot): throw the real weapon with bestAim's own
-    // matched (angle, power) — terrain- and gust-aware. Only a CAUTIOUS bot spends ONE Shell to measure a
-    // true nuke on a genuinely fresh target, and never when all-in (scarce ammo).
-    const cautious = this.ultraWeightsFor(botTank).premiumWaste >= 5000;
-    const allIn = ultraFiniteOffense(this.economyFor(botTank)) <= 2;
-    const measureFirst = !sameTarget && cautious && !allIn && isNukeWeapon(plan.weaponIndex);
-    const wi = measureFirst ? getDefaultWeaponIndex() : plan.weaponIndex;
-    return {weaponIndex: wi, angleDeg: plan.angleDeg, power: plan.power};
-  }
-
-  /** This Ultra bot's personality weights — drawn once per match from the seeded RNG (so it's stable
-   *  for the bot and deterministic for network play), making two Ultra bots play divergent games. */
-  private ultraWeightsFor(tank: CTank): UltraWeights {
-    let w = this.m_ultraPersonality.get(tank);
-    if (!w) {
-      const name = ULTRA_PERSONALITY_NAMES[this.m_rng.int(ULTRA_PERSONALITY_NAMES.length)];
-      w = ULTRA_PERSONALITIES[name];
-      this.m_ultraPersonality.set(tank, w);
-    }
-    return w;
-  }
-
-  /** True if this Ultra bot lost life since the START of its previous turn — an enemy shelled it, so
-   *  it now has our range. Updates the remembered life for next time. */
-  private ultraTookDamageSinceLastTurn(tank: CTank): boolean {
-    const life = tank.getHealth().nLife;
-    const prev = this.m_ultraLastLife.get(tank);
-    this.m_ultraLastLife.set(tank, life);
-    return prev !== undefined && life < prev - 1;
-  }
-
-  /** Number of living enemy tanks within `radius` of a tank — the "am I surrounded?" gauge that gates
-   *  buying a death (kamikaze) weapon. */
-  private ultraEnemiesWithin(tank: CTank, radius: number): number {
-    const p = tank.getPosition();
-    return this.enemiesOf(tank).filter(t => t.distanceTo(p.x, p.y) <= radius).length;
+  /** The live match, as the Ultra scout reads it. */
+  private scoutEnv(): ScoutEnv {
+    return {
+      tanks: this.m_tanks,
+      land: this.m_land,
+      field: this.aimField(),
+      wind: this.m_wind,
+      gustT0: this.m_gustT + CGameController.BOT_FIRE_DELAY,
+      launchDelay: CGameController.BOT_FIRE_DELAY + CGameController.FIRE_CHARGE_TIME + CGameController.FIRE_GREEN_HOLD,
+      crates: this.m_crateField.list(),
+      mines: this.m_mineField.list(),
+      rng: this.m_rng,
+      netMode: this.m_netMode,
+      finalRounds: this.m_gameType === EGameType.Rounds && this.m_currentRound > this.m_totalRounds * 0.75,
+      enemiesOf: t => this.enemiesOf(t),
+      economyFor: t => this.economyFor(t),
+      arsenalOf: t => this.arsenalOf(t),
+      blastRadius: w => this.scaledBlastRadius(w),
+      moveRange: w => this.moveRange(w),
+      aimDegToward: (pivot, target) => this.aimDegToward(pivot, target),
+      scoreOf: t => this.tankScore(t),
+    };
   }
 
   /** Longest-range Move utility index (for an Ultra reposition/crate drive), or -1 if none exist. */
@@ -4708,290 +4118,6 @@ export class CGameController implements ShotWorld {
     return best;
   }
 
-  // ---- READING THE OPPOSITION --------------------------------------------
-  // Seconds of exposure a tank should assume when weighing whether to stand on fallout: roughly one
-  // full lap of the turn order, since radiation DOT ticks in every in-battle state, not only on the
-  // victim's own turn. Scaled by how many tanks are still taking turns.
-  private static readonly ULTRA_SEC_PER_TURN = 5;
-  private static readonly ULTRA_MAX_EXPOSURE = 45;
-  // How many arsenal rows a player can actually SEE on the panel at once, and therefore the only
-  // weapons an Ultra bot is allowed to know an opponent holds. Matches the HUD list geometry: the
-  // strip is 70.8% of the 138px panel (≈97.7px) at 19.5px per `.wrow` — five rows, the rest scrolled
-  // out of sight. Anything past those five is a surprise for the bot exactly as it is for the player.
-  private static readonly ULTRA_VISIBLE_WEAPONS = 5;
-
-  /** Life the fallout at column x would cost a tank parked there until it acts again. Mirrors the DOT
-   *  updateTanks actually applies (strongest live zone × elapsed), so the estimate matches the bill. */
-  private ultraRadiationCost(x: number): number {
-    if (!GameConfig.radiationDamage || this.m_netMode) return 0; // fallout is cosmetic in both cases
-    if (!this.m_land.radiationAt(Math.floor(x))) return 0;
-    let dps = 0,
-      remaining = 0;
-    for (const z of this.m_land.getRadiationZones()) {
-      if (z.damagePerSecond > dps) dps = z.damagePerSecond;
-      if (z.timeRemaining > remaining) remaining = z.timeRemaining;
-    }
-    if (dps <= 0) return 0;
-    const living = this.m_tanks.filter(t => t.isAlive()).length || 1;
-    const exposure = Math.min(
-      remaining,
-      Math.min(CGameController.ULTRA_MAX_EXPOSURE, living * CGameController.ULTRA_SEC_PER_TURN),
-    );
-    return dps * exposure;
-  }
-
-  // Seconds from an Ultra bot committing to its turn until the round actually lands: the think delay,
-  // the FIRE wind-up, and a middling flight. A target has to survive this long for the shot to be
-  // worth firing — anything the fallout will finish first is a wasted round.
-  private static readonly ULTRA_NOMINAL_FLIGHT = 1.6;
-
-  private ultraImpactSeconds(): number {
-    return (
-      CGameController.BOT_FIRE_DELAY +
-      CGameController.FIRE_CHARGE_TIME +
-      CGameController.FIRE_GREEN_HOLD +
-      CGameController.ULTRA_NOMINAL_FLIGHT
-    );
-  }
-
-  /**
-   * How long `tank` has left if nobody touches it — the fallout it's parked in versus its shield,
-   * hazmat and armor, in the same order {@link CTank.applyRadiationDamage} soaks them. Infinity when
-   * it isn't on contaminated ground (or fallout is cosmetic). This is what stops an Ultra bot firing
-   * at a tank on 1% life that's about to expire on its own: the round arrives after the funeral.
-   */
-  private ultraSecondsToDie(tank: CTank): number {
-    if (!GameConfig.radiationDamage || this.m_netMode) return Infinity;
-    if (!this.m_land.radiationAt(Math.floor(tank.getPosition().x))) return Infinity;
-    let dps = 0;
-    for (const z of this.m_land.getRadiationZones()) if (z.damagePerSecond > dps) dps = z.damagePerSecond;
-    if (dps <= 0) return Infinity;
-    const h = tank.getHealth();
-    // Hazmat and armor are percentage soaks applied AFTER the shield is stripped; at 100% either one
-    // makes the tank immune to fallout, so it never dies of it.
-    const soak = (1 - h.nHazmat / 100) * (1 - h.nArmor / 100);
-    if (soak <= 0) return Infinity;
-    // The shield eats the raw ticks first, then the remainder chips life through the soak.
-    return h.nShield / dps + h.nLife / (dps * soak);
-  }
-
-  /**
-   * What the OTHER side is holding and what they've been throwing. Weapons are visible in this game,
-   * so an Ultra bot reads the enemy arsenal straight off their economy the way a human reads the depot
-   * — that's what lets it answer a nuke build with beams and a self-burial instead of finding out the
-   * hard way. The `fired*` tallies come from {@link ultraNoteEnemyShot}: capability is what they COULD
-   * do, those are what they actually DO.
-   */
-  private ultraThreatAgainst(botTank: CTank): UltraThreat {
-    const threat: UltraThreat = {...NO_THREAT};
-    for (const foe of this.enemiesOf(botTank)) {
-      if (foe.isSentry()) continue; // a turret carries no arsenal to read
-      const econ = this.economyFor(foe);
-      threat.credits = Math.max(threat.credits, econ.getCredits());
-      // ONLY what the panel actually shows. The arsenal list is a scrolling strip and a human reading
-      // an opponent's turn sees the first ULTRA_VISIBLE_WEAPONS rows of it — nothing further down.
-      // Reading the whole inventory here would be the bot seeing through the UI, so the threat model
-      // is built from exactly the same rows, in exactly the same order (staple first, then buy order).
-      // A nuke bought sixth is genuinely a surprise, to the bot as much as to the player.
-      for (const def of this.arsenalOf(foe).slice(0, CGameController.ULTRA_VISIBLE_WEAPONS)) {
-        const i = def.index;
-        const w = getWeapon(i);
-        if (isNukeWeapon(i)) threat.hasNuke = true;
-        if (isBeamWeapon(i)) threat.hasBeam = true;
-        if (w.getEarth() > 0) threat.hasEarth = true;
-        if (w.isCleaner()) threat.hasCleaner = true;
-        const dmg = w.getDamage();
-        if (dmg > threat.bigBlastDamage && !UTILITY_EXT.has(def.extType ?? 0)) threat.bigBlastDamage = dmg;
-      }
-      // What they can bring NEXT turn, not just what's on the panel now: the credit readout is on the
-      // same LCD as the arsenal, so a war chest deep enough for the cheapest nuke is public knowledge
-      // and worth planning around. It raises the expected incoming blast (enough to make turtling a
-      // candidate) but never sets `hasNuke` — that stays reserved for a round we can actually SEE,
-      // because money is an intention and a bought nuke is a commitment.
-      const affordable = this.cheapestNukeDamage(econ.getCredits());
-      if (affordable > threat.bigBlastDamage) threat.bigBlastDamage = affordable;
-
-      const seen = this.m_ultraEnemyFire.get(foe.getTeamId());
-      if (seen) {
-        threat.firedNukes += seen.nukes;
-        threat.firedBeams += seen.beams;
-        threat.firedEarth += seen.earth;
-        threat.shotsSeen += seen.shots;
-      }
-    }
-    return threat;
-  }
-
-  /** Damage of the heaviest nuke-class round `credits` could buy right now, or 0 if none is in reach. */
-  private cheapestNukeDamage(credits: number): number {
-    let best = 0;
-    for (let i = 0; i < WEAPON_DATABASE.length; i++) {
-      const cost = WEAPON_DATABASE[i].cost ?? 0;
-      if (cost <= 0 || cost > credits || !weaponEnabled(i) || !isNukeWeapon(i)) continue;
-      best = Math.max(best, getWeapon(i).getDamage());
-    }
-    return best;
-  }
-
-  /** Log a round a tank actually fired, so its OPPONENTS can read intent and not just inventory. */
-  private ultraNoteEnemyShot(shooter: CTank, weaponIndex: number): void {
-    if (shooter.isSentry()) return;
-    const team = shooter.getTeamId();
-    let rec = this.m_ultraEnemyFire.get(team);
-    if (!rec) {
-      rec = {nukes: 0, beams: 0, earth: 0, shots: 0};
-      this.m_ultraEnemyFire.set(team, rec);
-    }
-    rec.shots++;
-    if (isNukeWeapon(weaponIndex)) rec.nukes++;
-    if (isBeamWeapon(weaponIndex)) rec.beams++;
-    if (getWeapon(weaponIndex).getEarth() > 0) rec.earth++;
-  }
-
-  /** The squad's shared kill target: the WEAKEST living enemy. Every squadmate derives it from the
-   *  same public state, so they converge on one tank without passing notes — three half-dead enemies
-   *  still shoot back, one dead one doesn't. Ties break on x so the pick is stable across clients. */
-  private ultraFocusX(enemies: CTank[]): number | undefined {
-    let best: CTank | null = null,
-      bestHp = Infinity;
-    const impact = this.ultraImpactSeconds();
-    for (const e of enemies) {
-      if (this.ultraSecondsToDie(e) <= impact) continue; // don't rally the squad onto a dead man
-      const h = e.getHealth();
-      const hp = h.nLife + h.nShield;
-      if (hp < bestHp || (hp === bestHp && best && e.getPosition().x < best.getPosition().x)) {
-        best = e;
-        bestHp = hp;
-      }
-    }
-    return best ? best.getPosition().x : undefined;
-  }
-
-  /** Is the battle effectively decided? Only then does a teammate who is beating us stop being a
-   *  teammate (see the planner's `hostility`). Retaliation against one who shot US needs no endgame. */
-  private ultraEndgame(botTank: CTank): boolean {
-    if (this.enemiesOf(botTank).length <= 1) return true;
-    if (this.m_gameType === EGameType.Rounds) return this.m_currentRound > this.m_totalRounds * 0.75;
-    return false;
-  }
-
-  /** Gather the acting bot's world into the pure planner's input. */
-  private buildUltraCtx(botTank: CTank, enemies: CTank[]): UltraCtx {
-    const econ = this.economyFor(botTank);
-    const pos = botTank.getPosition();
-    const h = botTank.getHealth();
-
-    // Owned weapons, pre-resolved to the fields the blast scorer needs (Explosion Size + resolution
-    // folded into `radius`, so the planner compares true footprints).
-    const weapons: UltraWeapon[] = [];
-    for (let i = 0; i < WEAPON_DATABASE.length; i++) {
-      if (econ.getOwned(i) <= 0) continue;
-      const w = getWeapon(i);
-      const extNum = WEAPON_DATABASE[i].extType ?? 0;
-      const rad = w.getRadiation();
-      // Area reach from submunitions: a cluster's bomblets / an airburst's rain spread the damage
-      // wide, so give those a bigger effective footprint (why Ultra favours them vs a spread group).
-      const cluster = w.getClusterCount();
-      let spread = cluster > 1 ? Math.min(160, Math.max(40, cluster * 15)) : 0;
-      if (extNum === EXT_CODE.AIRBURST) spread = Math.max(spread, 120);
-      weapons.push({
-        index: i,
-        ext: extNum,
-        cost: WEAPON_DATABASE[i].cost ?? 0,
-        count: econ.isUnlimited(i) ? Infinity : econ.getOwned(i),
-        damage: w.getDamage(),
-        radius: this.scaledBlastRadius(w),
-        innerR: 0.5 * w.getSize(),
-        spread,
-        dotValue: rad.dmg * rad.time, // total damage-over-time this round lays down (gas / radioactive)
-        earth: w.getEarth(),
-        piercing: w.isRadioactive(),
-        isBeam: isBeamExt(w.getExtType()),
-        isCleaner: w.isCleaner(), // earth-remover (no damage) — digs the tank out when buried
-        isMine: extNum === EXT_CODE.MINE, // deploys a persistent mine on impact (area denial)
-        // Reserve nukes and other pricey ordnance for high-value shots.
-        isPremium: w.isNukeClass() || (WEAPON_DATABASE[i].cost ?? 0) >= CGameController.ULTRA_PREMIUM_COST_VALUE,
-        // Offensive = a damaging round the bot may fire AT a target (Shell + beams included; the
-        // utility/self-buff/death/mine/move/tracer/jet types are not).
-        // Airburst detonates at the ARC APEX, not on the ground — the planner aims ballistic,
-        // so it can't place one correctly; keep it out of the firing pool rather than wasting it.
-        offensive: w.getDamage() > 0 && !UTILITY_EXT.has(extNum) && extNum !== EXT_CODE.AIRBURST,
-      });
-    }
-
-    // A buried tank can't drive (startDrive refuses), so it has NO move range this turn — it must dig
-    // out (cleaner), beam, or heal instead.
-    const buried = botTank.isBuried();
-    let moveMaxDist = 0;
-    if (!buried) for (const i of moveWeaponIndices()) moveMaxDist = Math.max(moveMaxDist, this.moveRange(getWeapon(i)));
-
-    return {
-      self: {
-        x: pos.x,
-        y: pos.y,
-        life: h.nLife,
-        maxLife: botTank.getMaxLife(),
-        shield: h.nShield,
-        armor: h.nArmor,
-        hazmat: h.nHazmat,
-        credits: econ.getCredits(),
-        onRadiation: this.m_land.radiationAt(Math.floor(pos.x)),
-        buried,
-        threatened: this.ultraTookDamageSinceLastTurn(botTank),
-        score: this.tankScore(botTank),
-      },
-      enemies: enemies.map(e => {
-        const c = e.getBodyCenter(); // aim at the collision CENTRE, not the hull top (beams grazed high)
-        const eh = e.getHealth();
-        return {
-          x: c.x,
-          y: c.y,
-          life: eh.nLife,
-          maxLife: e.getMaxLife(),
-          shield: eh.nShield,
-          hitRadius: e.getHitRadius(),
-          buried: e.isBuried(),
-          secondsToDie: this.ultraSecondsToDie(e), // already dying? then it isn't a target
-        };
-      }),
-      weapons,
-      crates: this.m_crateField.list().map(c => ({x: c.x, kind: c.kind, amount: c.amount, landed: c.landed})),
-      field: this.aimField(),
-      wind: this.m_wind,
-      gustT0: this.m_gustT + CGameController.BOT_FIRE_DELAY,
-      muzzleFor: (deg: number) => botTank.muzzleForAngle(deg),
-      aimDegToward: (t: {x: number; y: number}) => this.aimDegToward(botTank.getTurretPivot(), new Vec2(t.x, t.y)),
-      moveMaxDist,
-      radiationAt: (x: number) => this.m_land.radiationAt(Math.floor(x)),
-      radiationCostAt: (x: number) => this.ultraRadiationCost(x),
-      mines: this.m_mines.map(m => m.x), // known mines — the bot won't drive over one
-      weights: this.ultraWeightsFor(botTank), // this bot's personality (ruthless / cautious / …)
-      rnd: Math.random,
-      // Our own squad: the planner prices splash on them as a cost, and tracks which of them have been
-      // putting rounds into their own side (see m_friendlyDamage).
-      allies: this.alliesOf(botTank).map((a): UltraAlly => {
-        const c = a.getBodyCenter();
-        const ah = a.getHealth();
-        return {
-          x: c.x,
-          y: c.y,
-          life: ah.nLife,
-          maxLife: a.getMaxLife(),
-          shield: ah.nShield,
-          hitRadius: a.getHitRadius(),
-          betrayal: this.m_friendlyDamage.get(a) ?? 0,
-          score: this.tankScore(a),
-        };
-      }),
-      threat: this.ultraThreatAgainst(botTank), // what the other side is holding / has been throwing
-      focusX: this.ultraFocusX(enemies), // the squad's shared kill target (weakest enemy)
-      endgame: this.ultraEndgame(botTank),
-      impactSeconds: this.ultraImpactSeconds(), // how long a target must survive to be worth shooting
-    };
-  }
-
-  // Weapon cost (credits) at/above which Ultra treats a round as premium ordnance to reserve.
-  private static readonly ULTRA_PREMIUM_COST_VALUE = 1200; // only genuinely pricey ordnance is "premium"
   // Ultra bots field a bigger war chest so they can actually AFFORD a nuke (real ones cost $4000-8000;
   // the 3000 default purse never stretches to one). The floor for an Ultra bot's starting credits.
   private static readonly ULTRA_START_CREDITS = 9000;
@@ -5006,8 +4132,8 @@ export class CGameController implements ShotWorld {
   }
 
   // ---- SETTINGS ----------------------------------------------------------
-  // Pushed from the options menu (see ui/applySettings). Start-time
-  // setters take effect on the next startGame; the rest are live. ──────────────
+  // Pushed from the options menu (see ui/applySettings). Start-time setters take
+  // effect on the next startGame; the rest are live.
   /** Credits each player starts a match with (applied on the next startGame). */
   setStartCredits(n: number): void {
     this.m_startCredits = Math.max(0, Math.round(n));
@@ -5383,13 +4509,14 @@ export class CGameController implements ShotWorld {
     // Mines: deploy order is deterministic (relayed fire → same order on every client), so hashing
     // them in array order detects a mine that drifted, armed, or detonated on one client but not
     // another (position + armed-state + weapon + count). Owner is attribution-only, not hashed.
-    for (const m of this.m_mines) {
+    const mines = this.m_mineField.list();
+    for (const m of mines) {
       mix(Math.round(m.x));
       mix(Math.round(m.y));
       mix(m.armed > 0 ? 1 : 0);
       mix(m.weaponIndex);
     }
-    mix(this.m_mines.length);
+    mix(mines.length);
     // Crates are deliberately NOT hashed. Their physics (CCrateField.update) free-runs every frame on the
     // wall-clock fixed-step count OUTSIDE the lockstep shot window — during the aim/watch phase, which
     // isn't step-synchronised across clients — so an airborne crate is a latency-worth of descent steps
@@ -5430,7 +4557,7 @@ export class CGameController implements ShotWorld {
       wind: {x: this.m_wind.x, y: this.m_wind.y},
       rngState: this.m_rng.getState(), // capture the cursor so a bootstrap restores it exactly
       // Owner as an INDEX (a CTank ref can't cross the wire); -1 = ownerless (an unattributed mine).
-      mines: this.m_mines.map(m => ({
+      mines: this.m_mineField.list().map(m => ({
         x: m.x,
         y: m.y,
         armed: m.armed,
@@ -5452,47 +4579,9 @@ export class CGameController implements ShotWorld {
     };
   }
 
-  /**
-   * Fly a draw-only "ghost" projectile from the acting tank so a spectator sees the
-   * opponent's shot arc. Reads the current aim (set by the relayed `aim` command). It
-   * never carves or damages — the authoritative snapshot delivers the real outcome.
-   */
-  netSpawnGhost(): void {
-    if (!this.m_netMode) return;
-    const tank = this.getCurrentTank();
-    if (!tank?.isAlive()) return;
-    const weapon = getWeapon(this.m_currentWeaponIndex);
-    const ext = weapon.getExtType();
-    if (isBeamExt(ext) || ext === EXT.MOVE || ext === EXT.JET) return; // no ballistic arc
-    const g = new CShot();
-    g.initFromTank(tank.getMuzzlePosition(), tank.firingAngle(), this.m_power, 0, 0, tank);
-    g.setWeaponIndex(this.m_currentWeaponIndex);
-    this.m_ghostShots.push(g);
-    this.markDirty();
-  }
-
-  /** Number of in-flight spectator ghost arcs (0 outside a network match). */
-  getGhostShotCount(): number {
-    return this.m_ghostShots.length;
-  }
-
-  /** Step spectator ghost projectiles; drop them on impact / off-world. */
-  private updateGhostShots(dt: number): void {
-    if (!this.m_ghostShots.length) return;
-    this.m_ghostShots = this.m_ghostShots.filter(g => {
-      g.update(dt, this.m_effWind, this.m_windGroundAt);
-      const p = g.getPosition();
-      if (g.isDead()) return false;
-      if (p.x < -50 || p.x > this.m_worldWidth + 50 || p.y > this.m_viewH + 50) return false;
-      return p.y < this.m_land.getHeightAt(p.x); // still above ground
-    });
-    this.markDirty();
-  }
-
   /** Apply an authoritative snapshot from the acting client (spectator side). */
   applyNetSnapshot(s: NetSnapshot): void {
     if (!s || !Array.isArray(s.tanks)) return; // defend against a malformed snapshot (see NET validation)
-    this.m_ghostShots = []; // the shot resolved — clear any in-flight visual arc
     s.tanks.forEach((st, i) => {
       if (st && typeof st === 'object') this.m_tanks[i]?.setNetState(st);
     });
@@ -5506,16 +4595,17 @@ export class CGameController implements ShotWorld {
     // field leave the cursor untouched.) See {@link NetSnapshot.rngState}.
     if (typeof s.rngState === 'number') this.m_rng.setState(s.rngState);
     // Reproduce deployed mines (position, arm countdown, owner-by-index). Absent on older snapshots →
-    // leave the local mines untouched. vy resets to 0 (settleMines re-derives it from the terrain).
+    // leave the local mines untouched.
     if (Array.isArray(s.mines)) {
-      this.m_mines = s.mines.map(m => ({
-        x: m.x,
-        y: m.y,
-        vy: 0,
-        armed: m.armed,
-        weaponIndex: m.weaponIndex,
-        owner: m.ownerIdx >= 0 ? (this.m_tanks[m.ownerIdx] ?? null) : null,
-      }));
+      this.m_mineField.adopt(
+        s.mines.map(m => ({
+          x: m.x,
+          y: m.y,
+          armed: m.armed,
+          weaponIndex: m.weaponIndex,
+          owner: m.ownerIdx >= 0 ? (this.m_tanks[m.ownerIdx] ?? null) : null,
+        })),
+      );
     }
     this.reconcileNetCrates(s); // pin supply crates from the authoritative snapshot
     this.markDirty();
@@ -6238,7 +5328,6 @@ export class CGameController implements ShotWorld {
   private m_displayH = 1;
   // Draw-only projectiles a spectator flies from a relayed fire — pure visual (the
   // authoritative snapshot does the real damage/terrain); never carve or hit.
-  private m_ghostShots: CShot[] = [];
 
   // Per-match play-stat tallies (uploaded INCREMENTALLY for the global About counters — see
   // takeStatsDelta). Reset in startGame; in a net match every client tallies (all simulate every
@@ -6261,29 +5350,6 @@ export class CGameController implements ShotWorld {
   // at turn start and consume rounds as they fire, like the original AI. Lazily created, bound to
   // each bot tank's own credits; cleared per match.
   private readonly m_botEconomy = new Map<CTank, CEconomy>();
-  // Ultra ranging memory: where each tank's last primary shot LANDED, and the aim (target + power) it
-  // was fired with — so an Ultra bot corrects its next shot's power off the observed over/undershoot.
-  // Ultra ranging memory — ONE atomic record per bot: the last shot's aim (target + fired ANGLE +
-  // power) and, once that exact shot lands on the ground, where it landed. Kept together (not two
-  // maps) so the landing always belongs to the shot that produced it. The angle is held constant while
-  // walking a target so the power↔range relation stays monotonic (a fresh solver angle each turn would
-  // jump basins and the landing wouldn't track power) — only the power is corrected.
-  private readonly m_ultraShot = new Map<
-    CTank,
-    {targetX: number; weapon: number; angle: number; power: number; landedX?: number}
-  >();
-  // Each Ultra bot's personality (weights), drawn once per match so two Ultra bots play differently.
-  private readonly m_ultraPersonality = new Map<CTank, UltraWeights>();
-  // Each Ultra bot's life at the START of its previous turn — a drop means an enemy has its range
-  // (it was shelled during the opponent's turn), so it should seek cover.
-  private readonly m_ultraLastLife = new Map<CTank, number>();
-  // FRIENDLY-FIRE LEDGER: life each tank has taken off its OWN side. Nobody keeps covering for the one
-  // who keeps hitting them — a squadmate's Ultra planner reads this and slides that tank from "protect
-  // at all costs" toward "fair game" as it climbs. Per battle (cleared with the rest of the match state).
-  private readonly m_friendlyDamage = new Map<CTank, number>();
-  // What each TEAM has actually been firing (nukes / beams / dirt), so an opponent can read intent on
-  // top of inventory: a side that has thrown two nukes is telling you what the third one is for.
-  private readonly m_ultraEnemyFire = new Map<number, {nukes: number; beams: number; earth: number; shots: number}>();
   private m_mapName = ''; // set (localised) on each map load; '' pre-load, never surfaced
   private m_assets: CAssetManager;
   private m_onImpact: ((x: number, y: number, strength: number) => void) | null = null;
@@ -6292,20 +5358,14 @@ export class CGameController implements ShotWorld {
   private m_tanksMoving = false; // tracks the tank-moving loop state
   private m_jetSounding = false; // tracks the jet.wav loop state
 
-  // Placed mines from special weapons, and Tracer aim markers. (Sentries are full tanks
-  // in m_tanks — see deploySentry — not placed-marker records.)
-  private m_mines: {
-    x: number;
-    y: number;
-    vy: number; // vertical fall speed — non-zero only while dropping into a fresh hole
-    owner: CTank | null;
-    weaponIndex: number;
-    armed: number;
-  }[] = [];
+  // Mines laid by special weapons. (Sentries are full tanks in m_tanks — see deploySentry.)
+  private readonly m_mineField = new CMineField();
   // Marks which live sentry tanks are the Minigun variant (→ fire "Machine Gun", not Shell).
   private m_sentryMinigun: WeakSet<CTank> = new WeakSet();
-  private m_homingLock = new Map<string, CanvasImageSource>();
-  private m_aimMarkers: {x: number; y: number; label?: string}[] = [];
+  // The guided round's fan / lit ground / lock reticle, and its per-colour reticle cache.
+  private readonly m_homingFx = new CHomingTelemetry();
+  // Tracer ranging pins.
+  private m_aimMarkers: AimMarker[] = [];
   // Floating "Show Points" damage numbers + "Show Blast Circles" rings (see game/CHitMarkers).
   private readonly m_markers = new CHitMarkers();
   // Victory fireworks (war-end, human wins), drawn in the sky behind the standings overlay.
@@ -6315,6 +5375,8 @@ export class CGameController implements ShotWorld {
   // botBrain); Ultra is level-11 only, so one instance serves the whole match.
   private m_bot: CClassicBotAI | null = null;
   private readonly m_ultraBot = new CBotUltraAI();
+  // What the Ultra bots know and remember about the match (see game/CUltraScout).
+  private readonly m_scout = new CUltraScout();
   // Supply crates on the field + their pickup messages, and a monotonic id counter.
   private readonly m_crateField = new CCrateField();
   // Live taunt speech bubbles (Chatter). One per speaker at a time; a new one replaces
@@ -6433,12 +5495,6 @@ export class CGameController implements ShotWorld {
 
   getTotalBattles(): number {
     return this.m_totalBattles;
-  }
-
-  // Sole reader of m_totalRounds (fed from settings via setTotalRounds); kept so the
-  // Play → Rounds setting stays wired until the round loop consumes it.
-  getTotalRounds(): number {
-    return this.m_totalRounds;
   }
 
   /** Per-TEAM life status for the top-left overlay ("%s: %d%% life") — one row per player, not per

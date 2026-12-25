@@ -56,8 +56,8 @@ Layer 1 is two directories, and the split is load-bearing:
   primitives they're built from (`CTank`, `CWeapon`, `CLand`, `CEconomy`, `CGameConfig`,
   `CControls`, `CRoster`, the bot brains, `rendering/*`). The UI imports ~12 of these.
 - **`src/game`** — the match itself: `CGameController` plus the subsystems it owns
-  (`CCamera`, `CChatter`, `CCrateField`, `CFireworks`, `CHitMarkers`, `CVictoryScene`,
-  `RenderGate`). **`CGameController` is the only thing in `game/` the UI imports.**
+  (`CCamera`, `CChatter`, `CCrateField`, `CFireworks`, `CHitMarkers`, `CHomingTelemetry`,
+  `CMineField`, `CUltraScout`, `CVictoryScene`, `aimIndicators`, `RenderGate`). **`CGameController` is the only thing in `game/` the UI imports.**
 
 Imports run ONE way — `ui` → `game` → `core`. `core` must never import from `game` or `ui`;
 `game` must never import from `ui`. (Enforced only by review, so check it.)

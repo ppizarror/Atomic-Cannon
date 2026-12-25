@@ -41,7 +41,6 @@ export class CMusicPlayer extends GainChannel {
   private m_current: string | null = null; // filename currently requested
   private m_loop = false; // whether the current track loops
   private m_playGen = 0; // bumped per play() so a superseded in-flight load doesn't also post 'play'
-  private m_onEnded: (() => void) | null = null;
   private readonly m_modules = new AudioAssetCache<ArrayBuffer>(MUSIC_BASE, res => res.arrayBuffer(), 'music');
 
   constructor(ctx: AudioContext, destination: AudioNode) {
@@ -79,18 +78,12 @@ export class CMusicPlayer extends GainChannel {
   }
 
   private onWorkletMessage(msg: {cmd: string; val?: unknown}): void {
-    if (msg.cmd === 'end') this.m_onEnded?.();
-    else if (msg.cmd === 'err') console.warn('libopenmpt error:', msg.val);
+    if (msg.cmd === 'err') console.warn('libopenmpt error:', msg.val);
   }
 
   /** Disabling the music channel stops the current track. */
   protected onDisable(): void {
     this.stop();
-  }
-
-  /** Fires when a non-looping track finishes (win/lose jingles). */
-  onEnded(cb: () => void): void {
-    this.m_onEnded = cb;
   }
 
   currentTrack(): string | null {

@@ -12,6 +12,7 @@
  * and keeps the cache small enough that a colour-jittered blast reuses a handful of entries.
  */
 
+import {TWO_PI} from '../../math/num';
 import {tryCanvas2d} from '../../util/canvas';
 
 /** Colour buckets are 4 bits per channel — 4096 possible, a few dozen in practice. */
@@ -85,7 +86,7 @@ export class CanvasQuadSink {
       // tinted dot so the particle still appears rather than silently vanishing.
       ctx.fillStyle = `rgb(${(tint >> 16) & 0xff},${(tint >> 8) & 0xff},${tint & 0xff})`;
       ctx.beginPath();
-      ctx.arc(x, y, Math.max(0.5, w / 2), 0, Math.PI * 2);
+      ctx.arc(x, y, Math.max(0.5, w / 2), 0, TWO_PI);
       ctx.fill();
       return;
     }

@@ -121,9 +121,6 @@ export class CEconomy {
   setFreeFire(on: boolean): void {
     this.m_freeFire = on;
   }
-  isFreeFire(): boolean {
-    return this.m_freeFire;
-  }
 
   /** Owned rounds for a weapon (UNLIMITED for staples / free-fire, 0 if none). */
   getOwned(index: number): number {

@@ -16,6 +16,7 @@
  * way `CChatter` / `botEconomy` keep their tests controller-free).
  */
 import type {CGameController, EGameState} from '../src/game/CGameController';
+import type {Mine} from '../src/game/CMineField';
 import type {CLand} from '../src/core/CLand';
 import type {CTank} from '../src/core/CTank';
 import type {CShot} from '../src/core/CShot';
@@ -41,14 +42,6 @@ export interface GCPriv {
   m_shotsFired: number;
   m_shots: CShot[];
   m_activeShot: CShot | null;
-  m_mines: {
-    x: number;
-    y: number;
-    vy: number;
-    armed: number;
-    weaponIndex: number;
-    owner: CTank | null;
-  }[];
   m_timers: Timer[];
   m_pendingSalvos: number;
   m_battleEndTime: number;
@@ -86,6 +79,7 @@ export interface GCPriv {
     update(dt: number, env: unknown): void;
   };
   m_markers: {hasAny(): boolean};
+  m_mineField: {list(): readonly Mine[]};
   // ── network ──
   m_netMode: boolean;
   m_netShotResolving: boolean;
@@ -247,7 +241,6 @@ export const GC_KEYS: Record<keyof GCPriv, true> = {
   m_shotsFired: true,
   m_shots: true,
   m_activeShot: true,
-  m_mines: true,
   m_timers: true,
   m_pendingSalvos: true,
   m_battleEndTime: true,
@@ -274,6 +267,7 @@ export const GC_KEYS: Record<keyof GCPriv, true> = {
   m_camera: true,
   m_crateField: true,
   m_markers: true,
+  m_mineField: true,
   m_netMode: true,
   m_netShotResolving: true,
   m_onNetTurnEnd: true,

@@ -1743,7 +1743,7 @@ export class CLand {
       if (fade <= 0) continue;
       // Each bucket on its own phase — grains next to each other are in different buckets, so the
       // coat shimmers instead of the whole map brightening and dimming as one.
-      const phase = (i % GLOW.PULSE_BUCKETS) * ((2 * Math.PI) / GLOW.PULSE_BUCKETS);
+      const phase = (i % GLOW.PULSE_BUCKETS) * (TWO_PI / GLOW.PULSE_BUCKETS);
       const pulse = GLOW.PULSE_BASE + GLOW.PULSE_AMP * Math.sin(this.m_radPulseT * GLOW.PULSE_RATE + phase); // prettier-ignore
       ctx.globalAlpha = clamp01(fade) * pulse;
       ctx.drawImage(cv, this.m_radGlowX, this.m_radGlowY);
