@@ -26,22 +26,22 @@
     "typecheck": "tsc -p tsconfig.app.json && tsc -p tsconfig.node.json && tsc -p tsconfig.worker.json"
   },
   "dependencies": {
-    "@preact/signals": "^2.11.1",
+    "@preact/signals": "^2.12.0",
     "pixi-filters": "^6.1.5",
-    "pixi.js": "^8.20.0",
+    "pixi.js": "^8.24.0",
     "preact": "^10.29.8"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20260823.1",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "@preact/preset-vite": "^2.10.6",
-    "@types/node": "^26.2.0",
-    "oxlint": "^1.79.0",
-    "playwright-core": "^1.62.1",
-    "prettier": "^3.9.6",
-    "tsx": "^4.23.12",
-    "typescript": "^7.0.2",
-    "vite": "^8.2.2",
-    "vitest": "^4.1.11",
-    "wrangler": "^4.125.0"
+    "@types/node": "^26.6.12",
+    "oxlint": "^1.99.0",
+    "playwright-core": "^1.66.1",
+    "prettier": "^3.10.3",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.177.0"
   }
 }

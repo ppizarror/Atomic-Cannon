@@ -1,7 +1,6 @@
 # Dot-files
 .DS_Store
 .git/
-.idea/
 *.log
 .claude/
 .vscode/
